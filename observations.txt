@@ -1,1 +1,88 @@
 - During testing cache hits and cache misses it , the prev passed but cache miss test was failing at a 0.50 threshold. It was confusing 
+
+
+With 50–100 users firing the same (or semantically similar) prompt at once, here's what happens in the current CacheService.get_or_set:
+1. All N requests miss the cache simultaneously. semantic_cache.check() finds nothing because nothing has been stored yet.
+2. All N requests proceed to call the LLM. You pay for 50–100 redundant inference calls instead of 1.
+3. All N requests then store() the result. Last-write-wins in Redis; 49–99 writes are pure waste.
+4. Zero users get a cache hit. Every user waits the full LLM latency (seconds), even though only one request needed to go to the model.
+Concrete problems:
+- Cost: you pay for ~N× the inference you actually need.
+- Latency: every user pays the full LLM round-trip instead of one user waiting and the rest getting a sub-10 ms cache hit.
+- Provider rate limits: burst of N concurrent calls can trip OpenRouter/Groq limits.
+- Redis write stampede: N redundant store() calls hitting Redis at once.
+
+
+Tradeoff	Detail
+Added latency	Lock acquisition adds a few Redis round-trips. Non-builder requests also wait/poll before getting their cache hit, so they're slightly slower than an instant hit — though still far faster than an LLM call.
+Lock granularity vs. semantic matching	RedisVL matches on vector distance, so "What is Redis?" and "Explain Redis to me" are different strings but similar vectors. A lock keyed on the exact prompt string won't serialize paraphrases — you'd still get duplicate LLM calls for semantically similar but not identical prompts. You'd need to lock on an embedding hash or use broader buckets, which risks false contention between unrelated prompts.
+Lock TTL & failure handling	If the builder's LLM call crashes or times out while holding the lock, other requests must not wait forever. You need a short TTL (e.g., 30–60 s) and/or lock renewal, plus logic to release/abandon the lock on failure so a subsequent request can retry the LLM call.
+Complexity	You now manage lock acquisition, polling/retry, TTL, deadlock avoidance, and fallback behavior if Redis lock ops fail.
+Availability coupling	The gateway already requires Redis for the cache, so adding Redis lock operations doesn't introduce a new dependency — but it does mean any Redis hiccup now blocks both lookup and the lock path.
+
+
+
+1. Locking: Bucket Based Locking implemented so that semantically similar paraphrases are matched: tradeoff: lock on an embedding hash or use borader buckets, riskss false contention betwee unrelated prompts
+2. If the builder's LLM call crashes or times out while holding the lock, other requests must not wait forever. You need a short TTL (e.g., 30–60 s) and/or lock renewal, plus logic to release/abandon the lock on failure so a subsequent request can retry the LLM call.
+
+
+Locking on the exact prompt only prevents duplicate calls for identical prompts. To catch semantic duplicates you'd need bucket-based locking or accept that paraphrases may still trigger duplicate LLM calls.
+
+
+4. Failure handling: if no hit after max retires by waiter:
+
+4. Waiters
+Requests that fail to acquire the lock:
+Sleep briefly (e.g., 50–100 ms)
+Re-check the cache (semantic_cache.check)
+If a hit now exists, return it as cache_hit=True with llm_latency=0
+Repeat up to a max wait (bounded by the lock TTL)
+Fallback: if still no hit after max retries, proceed to call the LLM directly (graceful degradation — never block forever)
+
+5. Failure handling
+If Redis lock ops fail entirely (Redis down), degrade gracefully: skip the lock and proceed with the existing miss path (call LLM, store).
+If the holder's LLM call errors, release the lock in a finally block so waiters aren't stranded; a waiter that times out can itself become the builder and retry the LLM.
+
+
+Sequence diagram
+Req A (miss)              Req B (miss, 10ms later)          Req C (miss, 20ms later)
+   |                           |                                 |
+   |-- SET NX PX (acquired) -->|                                 |
+   |                           |-- SET NX PX (failed) ---------->|
+   |                           |-- sleep 100ms                   |
+   | call LLM (2s)             |-- check cache (still miss)      |
+   | store in Redis            |-- sleep 100ms                   |
+   | DEL lock (release) ------>|                                 |
+   |                           |-- check cache (HIT!) ---------->|
+   |                           |-- return cached response        |
+   |-- return (cache_hit=F) -->|                                 |
+                                  |
+                              Req C: check cache (HIT!) -> return cached
+
+
+
+Tradeoffs (recap)
+Tradeoff	Impact
+Added latency	Waiters add ~100–300 ms of polling before getting a cache hit; still orders of magnitude faster than an LLM call.
+Lock granularity vs. semantic matching	Exact-prompt locks won't stop duplicate calls for paraphrases. Fixing that requires embedding-hash buckets or accepting some duplicates.
+Deadlock risk	Mitigated by lock TTL + compare-and-delete release + finally block.
+Complexity	New lock acquire/poll/release/fallback logic to maintain and test.
+Availability	No new external dependency (Redis already required), but lock failures must degrade gracefully.
+What I'd need to change
+
+
+
+ 
+My :
+
+- prefer embedding based hash buckets 
+- Mitigate by lock TTL + compare and delete release + finally block 
+
+
+Paraphraseds strings
+ 
+Implement
+
+1. Bucket / embedding-hash locking for paraphrases
+The problem with exact-string locking
+RedisVL matches on vector distance, so "What is Redis?" and "Explain Redis to me" are semantically near-duplicates — but they're different strings. An exact-string lock (semantic_cache:lock:<sha256(prompt)>) treats them as different keys, so both requests miss, both call the LLM, and both store. You still get the thundering herd for paraphrases.

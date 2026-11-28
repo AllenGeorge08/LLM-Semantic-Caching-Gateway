@@ -1,5 +1,6 @@
 import pandas as pd
-from app.cache.cache import CacheService, ChatRequest
+from app.schemas.request import ChatRequest
+from app.cache.cache import CacheService
 from app.metrics.evaluation import SemanticCacheEvaluator
 from app.config.config import DISTANCE_THRESHOLD
 
