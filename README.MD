@@ -161,7 +161,6 @@ flowchart LR
 | `app/config/` | Configuration and model identifiers. |
 | `app/metrics/` | Computes hit ratio, precision, recall, F1, confusion matrix, and latency percentiles. |
 | `app/benchmark_evaluation/` | Benchmark runner and datasets used to evaluate cache quality across thresholds. |
-| `app/utils/` | Small helpers used across modules. |
 | `app/main.py` | Initializes the FastAPI app. |
 | `tests/` | Tests for the cache layer, gateway logic, and API route. |
 | `.github/workflows/ci.yml` | Runs the test suite on every push and pull request. |
