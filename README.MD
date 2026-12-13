@@ -64,55 +64,112 @@ Pass one of these as `llm_model` in the request body.
 
 ## Architecture
 
+### Cache flow (detailed V2)
+
 ```mermaid
-%%{init: {'theme': 'dark', 'themeVariables': { 'fontFamily': 'Architects Daughter, Virgil, Comic Sans MS, sans-serif'}}}%%
-flowchart LR
-    classDef client fill:#1e293b,stroke:#475569,color:#e2e8f0,stroke-width:2px,rx:6px,ry:6px;
-    classDef router fill:#0f172a,stroke:#38bdf8,color:#f8fafc,stroke-width:2px,rx:8px,ry:8px;
-    classDef cache fill:#0f172a,stroke:#a855f7,color:#f8fafc,stroke-width:2px,rx:8px,ry:8px;
-    classDef redisSearch fill:#0f172a,stroke:#ef4444,color:#f8fafc,stroke-width:2px,rx:8px,ry:8px;
-    classDef decision fill:#172554,stroke:#60a5fa,color:#f8fafc,stroke-width:2px;
-    classDef hitBranch fill:#064e3b,stroke:#34d399,color:#f8fafc,stroke-width:2px,rx:8px,ry:8px;
-    classDef missBranch fill:#450a0a,stroke:#f87171,color:#f8fafc,stroke-width:2px,rx:8px,ry:8px;
-    classDef redisStore fill:#0f172a,stroke:#dc2626,color:#f8fafc,stroke-width:2px,rx:8px,ry:8px;
+flowchart TD
+    Client["👤 Client<br/>POST /api/v1/chat/completions"] --> API["app/api/chat.py<br/>chat_with_llm()"]
+    API --> GW["app/gateway/gateway.py<br/>handle()"]
+    GW --> CS["CacheService.get_or_set()"]
 
-    Client["👤 CLIENT"]:::client
-    Router["🔀 ROUTER"]:::router
-    SemanticCache["🧠 SEMANTIC CACHE LAYER"]:::cache
-    EmbedQuery["📐 EMBED QUERY"]:::cache
-    RedisVectorSearch["<img src='https://raw.githubusercontent.com/devicons/devicon/master/icons/redis/redis-original.svg' width='20' height='20'/> REDIS VECTOR SEARCH"]:::redisSearch
-    
-    Decision{"SIMILARITY >= THRESHOLD?"}:::decision
-    
-    TTLCheck["⏱️ TTL EXPIRY CHECK"]:::hitBranch
-    ReturnCached["⚡ RETURN CACHED RESPONSE"]:::hitBranch
-    
-    CallLLM["🤖 CALL LLM"]:::missBranch
-    StoreRedis["<img src='https://raw.githubusercontent.com/devicons/devicon/master/icons/redis/redis-original.svg' width='22' height='22'/> STORE IN REDIS CACHE<br/><code>[0.9, 0.1, 0.2, ...]</code>"]:::redisStore
+    CS --> Validate{"llm_model<br/>supported?"}
+    Validate -->|No| Err400["HTTP 400<br/>unsupported_model"]
+    Validate -->|Yes| Check["semantic_cache.check()<br/>RedisVL vector search<br/>(cache_latency measured)"]
 
-    %% Main Request Path
-    Client ==>|"Prompt Request"| Router
-    Router --> SemanticCache
-    SemanticCache --> EmbedQuery
-    EmbedQuery --> RedisVectorSearch
-    RedisVectorSearch --> Decision
+    Check --> Hit{"cached?"}
+    Hit -->|"HIT ✅"| HitResp["Return cached response<br/>cache_hit=true<br/>similarity = 1 - distance<br/>llm_latency=0"]
 
-    %% Cache Hit (YES) Branch
-    Decision -->|"YES"| TTLCheck
-    TTLCheck --> ReturnCached
-    ReturnCached -->|"RESPONSE"| Router
+    Hit -->|"MISS"| Bucket["_embedding_bucket(prompt)<br/>encode → quantize by BUCKET_BIN_WIDTH<br/>sha256 → bucket id"]
 
-    %% Cache Miss (NO) Branch
-    Decision -->|"NO"| CallLLM
-    CallLLM -->|"GENERATE RESPONSE"| StoreRedis
-    StoreRedis -->|"RESPONSE"| Router
+    Bucket --> Acquire["_acquire_lock()<br/>SET lock NX PX 60000<br/>token = uuid4()"]
 
-    %% Return Path to Client
-    Router ==>|"RESPONSE"| Client
+    Acquire --> Won{"lock<br/>acquired?"}
 
+    %% ---- Holder path ----
+    Won -->|"YES (holder)"| LLM["router.invoke(model, prompt)<br/>call LLM"]
+    LLM --> Store["semantic_cache.store()"]
+    Store --> Release["_release_lock()<br/>Lua compare-and-delete"]
+    Release --> MissResp["Return response<br/>cache_hit=false<br/>llm_latency=measured"]
+    LLM -.->|"LLM error"| Err502["HTTP 502<br/>LLM call failed"]
+    LLM -.->|"finally"| Release
+
+    %% ---- Waiter path ----
+    Won -->|"NO (waiter)"| Poll["sleep LOCK_POLL_INTERVAL (2s)"]
+    Poll --> Recheck["semantic_cache.check()"]
+    Recheck --> WHit{"cached now?"}
+    WHit -->|"HIT ✅"| WResp["Return cached response<br/>cache_hit=true<br/>llm_latency=0"]
+    WHit -->|"MISS"| Deadline{"waited &lt;<br/>LOCK_MAX_WAIT_SECONDS (55s)?"}
+    Deadline -->|"Yes"| Poll
+    Deadline -->|"No (timeout)"| Fallback
+
+    %% ---- Fallback path ----
+    Fallback["Fallback: call LLM directly<br/>(no lock)"] --> FStore["store()"]
+    FStore --> FResp["Return response<br/>cache_hit=false"]
+
+    %% ---- Graceful degradation ----
+    Acquire -.->|"Redis error"| Degrade["Skip lock<br/>proceed as old miss path"]
+    Degrade --> LLM
+
+    %% Styling
+    classDef hit fill:#064e3b,stroke:#34d399,color:#f8fafc,stroke-width:2px
+    classDef miss fill:#450a0a,stroke:#f87171,color:#f8fafc,stroke-width:2px
+    classDef lock fill:#172554,stroke:#60a5fa,color:#f8fafc,stroke-width:2px
+    classDef err fill:#3f1d1d,stroke:#fca5a5,color:#f8fafc,stroke-width:2px
+
+    class HitResp,WResp hit
+    class LLM,Store,Release,MissResp,Fallback,FStore,FResp miss
+    class Bucket,Acquire,Won,Poll,Recheck,WHit,Deadline lock
+    class Err400,Err502 err
 ```
 
+### Race-condition fix (3 concurrent requests, one bucket)
 
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Request A
+    participant B as Request B
+    participant C as Request C
+    participant CS as CacheService
+    participant R as Redis
+    participant L as LLM
+
+    Note over A,C: All 3 hit the same (or paraphrased) prompt at once
+
+    A->>CS: get_or_set(prompt)
+    B->>CS: get_or_set(prompt)
+    C->>CS: get_or_set(prompt)
+
+    A->>R: check() → MISS
+    B->>R: check() → MISS
+    C->>R: check() → MISS
+
+    A->>R: SET lock NX PX 60000 (token-A)
+    R-->>A: OK (acquired ✅)
+
+    B->>R: SET lock NX PX 60000 (token-B)
+    R-->>B: nil (denied ❌)
+
+    C->>R: SET lock NX PX 60000 (token-C)
+    R-->>C: nil (denied ❌)
+
+    Note over A: Holder — calls the LLM
+    A->>L: invoke(prompt)
+    L-->>A: response (2s)
+    A->>R: store(prompt, response)
+    A->>R: Lua release (token-A)
+    A-->>A: return cache_hit=false
+
+    Note over B,C: Waiters — poll every 2s
+    B->>CS: sleep 2s
+    C->>CS: sleep 2s
+    B->>R: check() → HIT ✅
+    C->>R: check() → HIT ✅
+    B-->>B: return cache_hit=true (llm_latency=0)
+    C-->>C: return cache_hit=true (llm_latency=0)
+
+    Note over B,C: Before the lock: 3 LLM calls. After: 1 LLM call + 2 cache hits.
+```
 ## Project structure
 
 ```
