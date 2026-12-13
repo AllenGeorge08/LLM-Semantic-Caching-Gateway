@@ -21,6 +21,7 @@
 4. Lock key: `semantic_cache:lock:bucket:<bucket_id>`.
 
 **Why it catches paraphrases:**
+
 Embedding models place semantically similar prompts close together in vector space. "What is Redis?" and "Explain Redis to me" produce nearby vectors, so most dimensions quantize to the same bin → same bucket ID → same lock → serialized. Unrelated prompts fall into distant bins → different buckets → independent.
 
 **Coarse vs. fine bin width tradeoff:**
